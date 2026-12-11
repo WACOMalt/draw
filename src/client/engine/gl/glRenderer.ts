@@ -2184,7 +2184,16 @@ export class GLRenderer implements Renderer {
         this.bindTarget(t.target);
         this.clear();
       }
-      if (t.append.length) work += this.drawStrokes(t.target, t.append, 0, wx0, wy0, scale, Infinity).work;
+      if (t.append.length) {
+        const done = this.drawStrokes(t.target, t.append, 0, wx0, wy0, scale, Infinity);
+        work += done.work;
+        // A walk still in a worker's hands: the rest stay to draw when it is back (dropped,
+        // the stroke was missing from the tile until it rendered again).
+        if (done.next < t.append.length) {
+          t.append = t.append.slice(done.next);
+          return work;
+        }
+      }
     }
     this.finishTile(t);
     return work;
@@ -2363,6 +2372,11 @@ export class GLRenderer implements Renderer {
     // Tile work stops here: on screen at the frame's budgets, offline at the slice (if any).
     const over = () => (this.offline ? performance.now() - start > this.offlineSlice || spent >= this.offlineFill : spent >= fill || performance.now() - start > jsBudget);
     let pending = false;
+    /**
+     * A tile drawn this frame still has work: it waits for dab walks in workers (it goes on when
+     * they are back: pool.onReady), or was held to its share.
+     */
+    let waiting = false;
     /** Tiles still rendering that were held to their share this frame (tileShare). */
     const capped: { t: Tile; view: boolean }[] = [];
     /** Work left in the view and its prefetch ring (not just in the coarser levels). */
@@ -2429,6 +2443,7 @@ export class GLRenderer implements Renderer {
           const left = fill - spent, share = this.offline ? this.offlineFill - spent : this.tileShare(t, fill, spent);
           spent += this.renderTile(t, share);
           if (!this.offline && t.job && share < left) capped.push({ t, view: r === ranges[0] });
+          if (this.needsWork(t)) waiting = true;
           this.tilesDrawn++;
         }
       }
@@ -2456,6 +2471,7 @@ export class GLRenderer implements Renderer {
         const left = fill - spent, share = this.offline ? this.offlineFill - spent : this.tileShare(t, fill, spent);
         spent += this.renderTile(t, share);
         if (!this.offline && t.job && share < left) capped.push({ t, view: false });
+        if (this.needsWork(t)) waiting = true;
         this.tilesDrawn++;
       }
     }
@@ -2505,8 +2521,8 @@ export class GLRenderer implements Renderer {
       this.invalidate();
       return;
     }
-    // A committed stroke's buffer can go once the tiles show it.
-    if (!pending) {
+    // A committed stroke's buffer can go once the tiles show it (not while one waits for walks).
+    if (!pending && !waiting) {
       for (const l of [...this.live.values()]) if (l.commitSeq !== null && l.commitSeq <= this.appliedSeq) this.liveCancel(l.id);
     }
 
