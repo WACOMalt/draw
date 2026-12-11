@@ -20,7 +20,8 @@ interface Entry {
 }
 
 class DabPool {
-  private workers: { w: Worker; busy: number }[] = [];
+  /** Each worker, its messages in flight, and the job ids in them. */
+  private workers: { w: Worker; busy: number; jobs: number[][] }[] = [];
   private urgent: Entry[] = [];
   private queue: Entry[] = [];
   /** Walks asked for and not back yet, by job id; and the record's job id. */
@@ -34,15 +35,26 @@ class DabPool {
   constructor(n: number) {
     for (let i = 0; i < n; i++) {
       const w = new DabWorker();
-      const slot = { w, busy: 0 };
+      const slot = { w, busy: 0, jobs: [] as number[][] };
       w.onmessage = (e: MessageEvent<DabResult[]>) => {
         slot.busy--;
+        slot.jobs.shift();
         this.take(e.data);
         this.pump();
       };
       w.onerror = () => {
-        // A worker that fails: its walks go back to the main thread (strokeDabs walks there).
+        // A worker that fails: its walks go back to the main thread (strokeDabs walks there), so
+        // no tile waits for them for good. With no worker left, all of them do.
         slot.busy = Infinity;
+        for (const id of slot.jobs.flat()) this.open.delete(id);
+        slot.jobs = [];
+        if (this.workers.every((x) => x.busy === Infinity)) {
+          this.open.clear();
+          this.urgent = [];
+          this.queue = [];
+        }
+        this.settle();
+        for (const f of this.listeners) f();
       };
       this.workers.push(slot);
     }
@@ -108,6 +120,7 @@ class DabPool {
         }
         if (!batch.length) break;
         slot.busy++;
+        slot.jobs.push(batch.map((j) => j.id));
         slot.w.postMessage(batch);
       }
     }
